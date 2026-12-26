@@ -23,6 +23,10 @@ esac
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 [[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
 [[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
+[[ -z "$SESSION_DISK_FLOOR_GIB" || "$SESSION_DISK_FLOOR_GIB" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "SESSION_DISK_FLOOR_GIB must be a number of GiB, 0 or more, not $SESSION_DISK_FLOOR_GIB"
+[[ -z "$PREFILL_OWE_ALONE" || "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1, not $PREFILL_OWE_ALONE"
+[[ -z "$SESSION_ASYNC" || "$SESSION_ASYNC" =~ ^[01]$ ]] || die "SESSION_ASYNC must be 0 or 1, not $SESSION_ASYNC"
+[[ -z "$ROUTER_EXACT" || "$ROUTER_EXACT" =~ ^[01]$ ]] || die "ROUTER_EXACT must be 0 or 1, not $ROUTER_EXACT"
 [[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1"
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
@@ -320,6 +324,7 @@ done
 [[ -z "$PREFILL_SHARE" || "$PREFILL_SHARE" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "PREFILL_SHARE must be a decimal above 0 and at most 1 (for example 0.65), not $PREFILL_SHARE"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
+check_session_disk_knobs
 check_prepared_knobs
 for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
@@ -388,6 +393,15 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; th
   state=$(prepared_state) || die "cannot compute prepared_state"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
     die "requested configuration differs from running server; run ./start.sh restart"
+  # Both containers run while the engine still loads, e.g. after a start that was killed: report success only once it answers.
+  auth=()
+  [[ "$API_KEY" != 1 ]] || { api_key_ensure; auth=(-H "@$(api_header_file)"); }
+  start=$SECONDS
+  until curl -sf --max-time 5 "${auth[@]}" "$URL/v1/models" >/dev/null 2>&1; do
+    running_here && running_worker 1 || die "a rank exited before the server answered; run ./start.sh restart"
+    (( SECONDS - start < WAIT_TIMEOUT )) || die "both containers run but the server did not answer in ${WAIT_TIMEOUT}s (WAIT_TIMEOUT); run ./start.sh restart"
+    sleep 5
+  done
   log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
   exit 0
 fi
@@ -455,6 +469,7 @@ if (( ! DRY )); then
       die "only $g GiB memory available on $(worker_host 1), $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
     fi
   fi
+  session_cache_check
   memguard_start
 fi
 vision_resolve_auto

@@ -81,7 +81,10 @@ case "$1" in
       grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
   logs) [[ -f "$d/logs.$last" ]] && cat "$d/logs.$last" || echo "a log line" ;;
   image) [[ -e "$SIM/image" ]] || exit 1; echo image-ident ;;
-  run) n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
+  run) if [[ "$*" == *"session_cache_trim /sessions "* ]]; then   # the disk guard's one-off container: run its script here
+         v="$*"; v=${v#* -v }; exec BASH -c "${last//session_cache_trim \/sessions /session_cache_trim ${v%%:/sessions *} }"
+       fi
+       n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
   *) exit 0 ;;
 esac
 """
@@ -613,6 +616,47 @@ detect_links() {
         code, out = self.run_script(["start.sh"])
         self.assertEqual(code, 0, out)
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
+
+
+class StartOnRunningPair(ScriptTest):
+    """./start.sh when both ranks already run: success only once the server answers."""
+
+    def running_pair(self, models_answer):
+        """Both ranks run with a matching marker; `models_answer` is what the fake curl does for /v1/models."""
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        code, out = self.run_script([
+            "-c", 'source scripts/config.sh && source scripts/nodes.sh && mkdir -p "$STATE_DIR" && write_prepared_marker',
+        ])
+        self.assertEqual(code, 0, out)
+        (self.tmp / "bin" / "curl").write_text("#!/bin/sh\ncase \"$*\" in *v1/models*) " + models_answer + " ;; esac\n")
+
+    def test_start_on_a_serving_pair_says_already_running(self):
+        self.running_pair("exit 0")
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("already running on both Sparks", out)
+        self.assertNotIn(" docker run -d ", (self.sim / "docker.log").read_text(), out)
+
+    def test_start_on_a_loading_pair_waits_for_the_server(self):
+        self.running_pair('[ -e "$SIM/loaded" ] && exit 0; : > "$SIM/loaded"; exit 22')
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.sim / "loaded").exists(), out)
+        self.assertIn("already running on both Sparks", out)
+
+    def test_start_fails_when_the_running_pair_never_answers(self):
+        self.running_pair("exit 22")
+        code, out = self.run_script(["start.sh"], {"WAIT_TIMEOUT": "0"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("did not answer", out)
+        self.assertNotIn("already running on both Sparks", out)
+
+    def test_start_fails_when_a_rank_exits_while_waiting(self):
+        self.running_pair('echo "' + NAME + '" >> "$SIM/hosts/w1/exited"; exit 22')
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("a rank exited", out)
 
 
 class ProgramLimit(ScriptTest):
@@ -1647,6 +1691,143 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests:/root/.cache/tensorfold/file-digests", out)
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests &&", out)
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
+
+
+    def test_session_disk_floor_and_prefill_owe_alone_env_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": "12.5", "PREFILL_OWE_ALONE": "0", "SESSION_ASYNC": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSION_DISK_FLOOR_GIB=12.5", out)
+        self.assertIn("TF_DSV41_PREFILL_OWE_ALONE=0", out)
+        self.assertIn("TF_DSV41_SESSION_ASYNC=1", out)
+        for bad in ("-1", "abc"):
+            c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": bad})
+            self.assertNotEqual(c, 0, o)
+            self.assertIn("SESSION_DISK_FLOOR_GIB must be a number of GiB", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREFILL_OWE_ALONE": "2"})
+        self.assertNotEqual(c, 0, o)
+        self.assertIn("PREFILL_OWE_ALONE must be 0 or 1", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": "2"})
+        self.assertNotEqual(c, 0, o)
+        self.assertIn("SESSION_ASYNC must be 0 or 1", o)
+
+
+class SessionCacheDisk(StartRestart):
+    """start.sh keeps the newest session folders on each Spark and deletes older ones, while no rank runs."""
+    GIB = 1048576  # KiB
+    IDS = ["%016x" % i for i in range(1, 6)]  # oldest first
+
+    def setUp(self):
+        super().setUp()
+        self.free(500)
+        df = self.tmp / "bin" / "df"   # each folder in df_gib counts against the fake disk, as real ones do
+        df.write_text(f"""#!{BASH}
+free=$(cat "$SIM/df_gib"); per=$(cat "$SIM/df_folder_gib" 2>/dev/null || echo 0); n=0
+for d in "${{!#}}"/*/; do [[ ! -d "$d" ]] || n=$((n + 1)); done
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "disk 1 1 $(( (free - n * per) * 1048576 )) 1% /"
+""")
+        df.chmod(0o755)
+        self.dirs = {"head": self.home / ".cache/dsv41-tensorfold/sessions-model",
+                     "w1": self.sim / "home/w1/.cache/dsv41-tensorfold/sessions-model"}
+
+    def free(self, gib, folder=0):
+        (self.sim / "df_gib").write_text(str(gib))
+        (self.sim / "df_folder_gib").write_text(str(folder))
+
+    def fill(self, names, rank=None):
+        for i, (host, root) in enumerate(self.dirs.items()):
+            for age, name in enumerate(names):
+                d = root / name / f"rank{i}"
+                d.mkdir(parents=True)
+                (d / "a.kv").write_text("x")
+                for f in (d / "a.kv", d, d.parent):
+                    os.utime(f, (1000 + age, 1000 + age))
+
+    def folders(self, host):
+        return sorted(p.name for p in self.dirs[host].iterdir())
+
+    def start(self, extra=None, mode="restart"):
+        return self.run_script(["start.sh", mode], {"PREPARE": "0", **(extra or {})})
+
+    def test_keeps_the_two_newest_on_both_sparks(self):
+        self.fill(self.IDS)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[-2:], out)
+        self.assertIn(f"Session cache on w1: removed {self.IDS[0]}", out)
+        self.assertEqual(sorted(self.launched()), ["head", "w1"], out)
+
+    def test_nothing_to_do_starts_no_container(self):
+        self.fill(self.IDS[:2])
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("session_cache_trim", (self.sim / "docker.log").read_text())
+        self.assertEqual(self.folders("head"), self.IDS[:2])
+
+    def test_short_disk_deletes_more_but_never_the_newest(self):
+        self.fill(self.IDS[:2])
+        self.free(200, 82)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[1:2], out)
+        self.assertNotIn("free some disk", out)
+
+    def test_full_disk_warns_and_still_starts(self):
+        self.fill(self.IDS[:2])
+        self.free(90, 30)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), self.IDS[1:2], out)
+        self.assertEqual(out.count("free some disk or lower SESSION_DISK_GIB"), 2, out)
+
+    def test_all_keeps_everything(self):
+        self.fill(self.IDS)
+        code, out = self.start({"SESSION_DISK_KEEP": "all"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_session_disk_disabled_skips_cleanup(self):
+        self.fill(self.IDS)
+        code, out = self.start({"SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("session_cache_trim", (self.sim / "docker.log").read_text())
+        self.assertEqual(self.folders("head"), self.IDS)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_foreign_entries_are_left_alone(self):
+        self.fill(self.IDS[:3])
+        root = self.dirs["head"]
+        (root / "notes").mkdir()
+        (root / "00000000000000aa").mkdir()
+        (root / "00000000000000aa" / "mine.txt").write_text("not a rank folder")
+        (root / "00000000000000bb").symlink_to(self.home)
+        code, out = self.start({"SESSION_DISK_KEEP": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), [self.IDS[2], "0" * 14 + "aa", "0" * 14 + "bb", "notes"], out)
+        self.assertTrue((self.home / "model").is_dir())
+
+    def test_dry_run_and_running_server_delete_nothing(self):
+        self.fill(self.IDS)
+        code, out = self.start({"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), self.IDS)
+        self.stuck("w1")
+        for h in self.dirs:
+            self.containers(h, NAME)
+        code, out = self.start()
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_settings(self):
+        for var, bad in [("SESSION_DISK_KEEP", "0"), ("SESSION_DISK_KEEP", "two"), ("SESSION_DISK_GIB", "80G")]:
+            with self.subTest(var=var, bad=bad):
+                self.containers("head", NAME)
+                code, out = self.start({var: bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(var, out)
+                self.assertEqual(self.left("head"), [NAME])
 
 
 if __name__ == "__main__":
