@@ -281,7 +281,7 @@ ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 # STREAM_SEARCH=1: CUDA context search kernel instead of Triton (bit-exact)
-STREAM_SEARCH="${STREAM_SEARCH:-1}"
+STREAM_SEARCH="${STREAM_SEARCH:-0}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
 VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
 _VISION_IDLE_UNLOAD_EXPLICIT=0
@@ -711,6 +711,8 @@ engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(
 
 check_prepared_knobs() {
   [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
+  [[ "$STREAM_SEARCH" =~ ^[01]$ ]] || die "STREAM_SEARCH must be 0 or 1, not $STREAM_SEARCH"
+  [[ "$STREAM_SEARCH" != 1 || "$STREAM_RB" == 2 ]] || die "STREAM_SEARCH=1 requires STREAM_RB=2"
   [[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || \
     die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
 }
