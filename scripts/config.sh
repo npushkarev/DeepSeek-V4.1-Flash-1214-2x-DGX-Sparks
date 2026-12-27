@@ -106,6 +106,7 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
 THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
 LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
+LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}" # 1: tensorfold --loop-guard-stop stops a looped turn instead of answering (#330)
 # Optional default sampling flags forwarded to `tensorfold-dsv41 serve` (unset: engine defaults)
 TEMPERATURE="${TEMPERATURE:-}"
 TOP_P="${TOP_P:-}"
@@ -129,6 +130,8 @@ IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
 # 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
+# 0161 (#336): 0 (default): strip suppressed DSML post-hoc; 1: pass TENSORFOLD_TOOL_NONE_GRAMMAR=1 to block DSML during decode under tool_choice="none"
+TOOL_NONE_GRAMMAR="${TOOL_NONE_GRAMMAR:-${TENSORFOLD_TOOL_NONE_GRAMMAR:-${TF_DSV41_TOOL_NONE_GRAMMAR:-0}}}"
 # 0136: opt-in DSML unoffered tool-name alias mapping (#297)
 TOOL_NAME_ALIAS="${TOOL_NAME_ALIAS:-${TENSORFOLD_TOOL_NAME_ALIAS:-0}}"
 SESSIONS="${SESSIONS:-1}"
@@ -469,6 +472,7 @@ dsv41_engine_env() {
     "TF_DSV41_BIAS_VL=1"
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
+    "TENSORFOLD_TOOL_NONE_GRAMMAR=$TOOL_NONE_GRAMMAR"
     "TENSORFOLD_TOOL_NAME_ALIAS=$TOOL_NAME_ALIAS"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"

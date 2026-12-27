@@ -1709,6 +1709,18 @@ class PreparedOnlyKnobs(StartRestart):
         c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": "2"})
         self.assertNotEqual(c, 0, o)
         self.assertIn("SESSION_ASYNC must be 0 or 1", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "TOOL_NONE_GRAMMAR": "1"})
+        self.assertEqual(c, 0, o)
+        self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=1", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "TOOL_NONE_GRAMMAR": "2"})
+        self.assertNotEqual(c, 0, o)
+        self.assertIn("TOOL_NONE_GRAMMAR must be 0 or 1", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1", "LOOP_GUARD_STOP": "1"})
+        self.assertEqual(c, 0, o)
+        self.assertIn("--loop-guard-stop", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD_STOP": "2"})
+        self.assertNotEqual(c, 0, o)
+        self.assertIn("LOOP_GUARD_STOP must be 0 or 1", o)
 
 
 class SessionCacheDisk(StartRestart):
