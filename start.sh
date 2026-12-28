@@ -783,6 +783,23 @@ fi
 
 SESSION_MKDIR_R1=""
 SESSION_VOL_R1=""
+DSPINE2_VOL_R1=""
+[[ -z "$DSPINE2_DIR" ]] || DSPINE2_VOL_R1="-v ${WORKER_DSPINE2_DIR:-$DSPINE2_DIR}:/dspine2:ro"
+LOOP_VOL_R1=""
+if [[ -n "${LOOP_DIR:-}" ]]; then
+  WORKER_LOOP_DIR="${WORKER_LOOP_DIR:-\$HOME/.cache/dsv41-tensorfold/loop-adapter}"
+  [[ -s "$LOOP_DIR/loop.json" ]] || die "LOOP_DIR $LOOP_DIR is missing loop.json"
+  LOOP_VOL_R1="-v $WORKER_LOOP_DIR:/loop:ro"
+  if (( ! DRY )); then
+    _lsha=$(sha256sum "$LOOP_DIR/loop.json" | awk '{print $1}')
+    _rsha=$(worker 1 "sha256sum $WORKER_LOOP_DIR/loop.json 2>/dev/null | awk '{print \$1}'" || true)
+    if [[ "$_lsha" != "$_rsha" ]]; then
+      log "Syncing recurrent-depth loop adapter from $LOOP_DIR to $(worker_host 1) (passes=${LOOP_PASSES:-3})"
+      tar -C "$LOOP_DIR" -cf - . | worker 1 "rm -rf $WORKER_LOOP_DIR && mkdir -p $WORKER_LOOP_DIR && tar -C $WORKER_LOOP_DIR -xf -"
+    fi
+    unset _lsha _rsha
+  fi
+fi
 if [[ "$SESSION_DISK" == 1 ]]; then
   SESSION_MKDIR_R1=" $WORKER_SESSIONS_DIR"
   SESSION_VOL_R1="-v $WORKER_SESSIONS_DIR:/sessions"
@@ -796,6 +813,8 @@ remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_D
     -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
     -v $WORKER_PREPARED_DIR:/prepared \
     ${SESSION_VOL_R1} \
+    ${DSPINE2_VOL_R1} \
+    ${LOOP_VOL_R1} \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
     -v $WORKER_RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests \
     ${ATTIC_VOL_R1} \
@@ -819,6 +838,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$RUNTIME_CACHE_DIR:/cache"
       -v "$RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests")
 [[ "$SESSION_DISK" != 1 ]] || here+=(-v "$SESSIONS_DIR:/sessions")
+[[ -z "$DSPINE2_DIR" ]] || here+=(-v "$DSPINE2_DIR:/dspine2:ro")
+[[ -z "${LOOP_DIR:-}" ]] || here+=(-v "$LOOP_DIR:/loop:ro")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
